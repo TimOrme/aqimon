@@ -184,22 +184,135 @@ async def add_epa_read(
     )
 
 
-async def add_read(dbconn: databases.Database, event_time: datetime, pm25: float, pm10: float):
+async def add_device(
+    dbconn: databases.Database,
+    device_name: str,
+    registration_timestamp: datetime,
+) -> int:
+
+    formatted_time = int(registration_timestamp.timestamp())
+    device_id = await dbconn.execute(
+        query="INSERT INTO devices (device_name, registration_timestamp) VALUES (:device_name, :registration_timestamp)",
+        values={
+            "device_name": device_name,
+            "registration_timestamp": formatted_time
+        },
+    )
+    return device_id
+
+
+async def get_status_id(db: databases.Database, status_code: str) -> int:
+    result = await db.fetch_one("SELECT status_id FROM device_statuses WHERE code = :status_code", {"status_code": status_code})
+    return result.status_id
+
+async def add_device_status(
+    dbconn: databases.Database,
+    event_time: datetime,
+    device_id: int,
+    status_id: int,
+):
+    formatted_time = int(event_time.timestamp())
+    await dbconn.execute(
+        query="INSERT INTO device_log (event_time, device_id, status_id) VALUES (:formatted_time, :device_id, :status_id)",
+        values={
+            "formatted_time": formatted_time,
+            "device_id": device_id,
+            "status_id": status_id,
+        },
+    )
+
+
+async def add_device_error(
+    dbconn: databases.Database,
+    event_time: datetime,
+    device_id: int,
+    error_message: str,
+):
+    formatted_time = int(event_time.timestamp())
+    status_id = await get_status_id(dbconn, "ERRORING")
+    await dbconn.execute(
+        query="INSERT INTO device_log VALUES (:device_id, :formatted_time, :status_id, :error_message)",
+        values={
+            "formatted_time": formatted_time,
+            "device_id": device_id,
+            "status_id": status_id,
+            "error_message": error_message,
+        },
+    )
+
+async def add_read(
+    dbconn: databases.Database,
+    event_time: datetime,
+    device_id: int,
+    pm25: float | None,
+    pm10: float | None,
+    ground_level_ozone: float | None,
+    carbon_monoxide: float | None,
+    sulfur_dioxide: float | None,
+    nitrogen_dioxide: float | None,
+):
     """Add a raw read entry to the database."""
     formatted_time = int(event_time.timestamp())
     await dbconn.execute(
-        query="INSERT INTO read_log VALUES (:formatted_time, :pm25, :pm10)",
+        query="INSERT INTO read_log VALUES (:formatted_time, :device_id, :pm25, :pm10, :ground_level_ozone, :carbon_monoxide, :sulfur_dioxide, :nitrogen_dioxide)",
         values={
             "formatted_time": formatted_time,
+            "device_id": device_id,
             "pm25": pm25,
             "pm10": pm10,
+            "ground_level_ozone": ground_level_ozone,
+            "carbon_monoxide": carbon_monoxide,
+            "sulfur_dioxide": sulfur_dioxide,
+            "nitrogen_dioxide": nitrogen_dioxide,
         },
     )
 
 
 async def create_tables(dbconn: databases.Database):
     """Create database tables, if they don't already exist."""
-    await dbconn.execute("""CREATE TABLE IF NOT EXISTS read_log (event_time integer, pm25 real, pm10 real)""")
+    await dbconn.execute("""CREATE TABLE IF NOT EXISTS devices
+                            (
+                                device_id INTEGER PRIMARY KEY,
+                                device_name TEXT NOT NULL UNIQUE,
+                                registration_timestamp INTEGER NOT NULL
+                            )""")
+
+    await dbconn.execute("""CREATE TABLE IF NOT EXISTS device_log
+                            (
+                                device_id integer NOT NULL,
+                                event_time integer NOT NULL,
+                                status_id integer NOT NULL,
+                                error_message text,
+                                FOREIGN KEY (device_id) REFERENCES devices(device_id),
+                                FOREIGN KEY (status_id) REFERENCES device_statuses(status_id)
+                            )""")
+
+    await dbconn.execute("""CREATE TABLE IF NOT EXISTS device_statuses
+                            (
+                                status_id INTEGER PRIMARY KEY,
+                                code text,
+                                display_name text
+                            )""")
+
+    await dbconn.execute("""INSERT INTO device_statuses (status_id, code, display_name) VALUES 
+    (1, "IDLE", "Idle"),
+    (2, "WARM_UP", "Warming Up"),
+    (3, "READING", "Reading"),
+    (4, "ERRORING", "Erroring")
+    ON CONFLICT(status_id) DO NOTHING;""")
+
+    await dbconn.execute("""CREATE TABLE IF NOT EXISTS read_log 
+                            (
+                                event_time integer NOT NULL, 
+                                device_id integer NOT NULL, 
+                                pm25 real, 
+                                pm10 real, 
+                                ground_level_ozone real, 
+                                carbon_monoxide real, 
+                                sulfur_dioxide real, 
+                                nitrogen_dioxide real,
+                                FOREIGN KEY (device_id) REFERENCES devices(device_id)    
+                            )""")
     await dbconn.execute("""CREATE INDEX IF NOT EXISTS read_eventtime ON read_log (event_time)""")
     await dbconn.execute(
         """CREATE TABLE IF NOT EXISTS epa_aqi_log 

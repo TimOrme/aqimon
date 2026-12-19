@@ -1,9 +1,12 @@
 """Core server module."""
+import sqlite3
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi_utilities import repeat_every
+from pydantic import BaseModel
 from starlette.responses import FileResponse
 import uvicorn
 import databases
@@ -15,16 +18,16 @@ from .database import (
     get_latest_read,
     get_latest_epa_aqi,
     add_read,
+    add_device,
     add_epa_read,
     get_averaged_reads,
     create_tables,
     clean_old,
     ReadLogEntry,
     EpaAqiLogEntry,
+    add_device_status, get_status_id, add_device_error,
 )
 from .read import AqiRead, Reader
-from .read.mock import MockReader
-from .read.novapm import OpinionatedReader
 from . import aqi_common
 from .config import Config, get_config_from_env
 import logging
@@ -34,7 +37,31 @@ from typing import Optional, List
 
 log = logging.getLogger(__name__)
 
-app = FastAPI()
+
+class ForeignKeyConnection(sqlite3.Connection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.execute("PRAGMA foreign_keys = ON;")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config = get_config_from_env()
+    # Create path if it doesn't exist
+    Path(config.database_path).parent.mkdir(parents=True, exist_ok=True)
+    db = databases.Database(f"sqlite+aiosqlite:///{config.database_path}", factory=ForeignKeyConnection)
+    # Connect to db and create all tables
+    await db.connect()
+    await create_tables(db)
+    # Set shared app state for db
+    app.state.database = db
+
+    yield
+
+    # Shutdown: clean up resources
+    await db.disconnect()
+
+
+app = FastAPI(lifespan=lifespan)
 
 project_root = Path(__file__).parent.resolve()
 static_dir = project_root / "static"
@@ -60,124 +87,9 @@ def get_config():
     return get_config_from_env()
 
 
-@lru_cache(maxsize=1)
-def get_database(config: Config = Depends(get_config)) -> databases.Database:
-    """Retrieve database instance.
-
-    Creates a path to the database if it doesn't exist.
-
-    Uses LRU cache to simulate a singleton.
-    """
-    Path(config.database_path).parent.mkdir(parents=True, exist_ok=True)
-    return databases.Database(f"sqlite+aiosqlite:///{config.database_path}")
-
-
-def build_reader() -> ScheduledReader:
-    """Retrieve the reader class.
-
-    Uses LRU cache to simulate a singleton.
-    """
-    conf = get_config()
-    if conf.reader_type == "MOCK":
-        return ScheduledReader(None, MockReader())
-    elif conf.reader_type == "NOVAPM":
-        return ScheduledReader(
-            None,
-            OpinionatedReader(
-                ser_dev=conf.usb_path,
-                warm_up_secs=conf.warm_up_sec,
-                iterations=conf.sample_count_per_read,
-                sleep_time=conf.sleep_sec_between_reads,
-                command_wait_time=conf.command_wait_time,
-            ),
-        )
-    else:
-        raise Exception("Invalid reader type specified")
-
-
-reader = build_reader()
-
-
-def get_reader() -> ScheduledReader:
-    """Retrieve the global reader to find state from.
-
-    TODO: Change this to not rely on global module-level state.
-    """
-    global reader
-    return reader
-
-
-@app.on_event("startup")
-async def database_connect():
-    """Connect to the database, and create tables on startup."""
-    database = get_database(get_config_from_env())
-    await database.connect()
-    await create_tables(database)
-
-
-@app.on_event("shutdown")
-async def database_disconnect():
-    """Disconnect from the database on shutdown."""
-    database = get_database(get_config_from_env())
-    await database.disconnect()
-
-
-@app.on_event("startup")
-async def read_from_device() -> None:
-    """Background cron task to read from the device."""
-    config = get_config_from_env()
-    database = get_database(config)
-    scheduled_reader = get_reader()
-
-    async def read_function() -> None:
-        try:
-            # Set the approximate time of the next read
-            result: AqiRead = await scheduled_reader.reader.read()
-            event_time = datetime.now()
-            await add_read(
-                dbconn=database,
-                event_time=event_time,
-                pm25=result.pmtwofive,
-                pm10=result.pmten,
-            )
-
-            averaged_reads = await get_averaged_reads(
-                dbconn=database, lookback_to=event_time - timedelta(minutes=config.epa_lookback_minutes)
-            )
-            if averaged_reads:
-                read_list = [
-                    aqi_common.PollutantReading(averaged_reads.avg_pm25, aqi_common.Pollutant.PM_25),
-                    aqi_common.PollutantReading(averaged_reads.avg_pm10, aqi_common.Pollutant.PM_10),
-                ]
-                epa_aqi = aqi_common.calculate_epa_aqi(read_list)
-
-                if epa_aqi:
-                    pollutant = POLLUTANT_MAP.get(epa_aqi.responsible_pollutant)
-
-                    if pollutant is None:
-                        raise Exception(f"Invalid Pollutant! {epa_aqi.responsible_pollutant}")
-
-                    await add_epa_read(
-                        dbconn=database,
-                        event_time=event_time,
-                        epa_aqi=epa_aqi.reading,
-                        pollutant=pollutant,
-                        read_count=averaged_reads.count,
-                        oldest_read_time=averaged_reads.oldest_read_time,
-                    )
-                else:
-                    log.warning("No EPA Value was calculated.")
-
-            await clean_old(dbconn=database, retention_minutes=config.retention_minutes)
-            scheduled_reader.next_schedule = datetime.now() + timedelta(seconds=config.poll_frequency_sec)
-        except Exception as e:
-            log.exception("Failed to retrieve data from reader", e)
-            scheduled_reader.next_schedule = datetime.now() + timedelta(seconds=config.poll_frequency_sec)
-
-    # Note that we leverage the @repeat_every decorator here, but as a regular function call.  This allows us to
-    # use a non-global config object to specify the poll frequency
-    repeater = repeat_every(seconds=config.poll_frequency_sec)
-    await repeater(read_function)()
+def get_database(request: Request) -> databases.Database:
+    """Retrieve database instance."""
+    return request.app.state.database
 
 
 def convert_all_to_view_dict(reads: List[ReadLogEntry], epas: List[EpaAqiLogEntry]):
@@ -234,15 +146,82 @@ async def latest_data(
 
 
 @app.get("/api/status")
-async def status(reader: ScheduledReader = Depends(get_reader)):
+async def status():
     """Get the system status."""
-    last_exception = reader.reader.get_state().last_exception
 
-    return {
-        "reader_status": str(reader.reader.get_state().status.name),
-        "reader_exception": str(last_exception) if last_exception else None,
-        "next_schedule": int(reader.next_schedule.timestamp() * 1000) if reader.next_schedule else None,
-    }
+    return {"status": "OK"}
+
+
+class RegisterDevice(BaseModel):
+    device_name: str
+
+
+@app.post("/api/register")
+async def register_device(
+    device_details: RegisterDevice,
+    database: databases.Database = Depends(get_database),
+):
+    device_id = await add_device(
+        database,
+        device_name=device_details.device_name,
+        registration_timestamp=datetime.now()
+    )
+    return {"device_id": device_id}
+
+
+class UpdateStatus(BaseModel):
+    device_id: int
+    status: str
+
+
+@app.post("/api/status")
+async def update_device_status(
+    status: UpdateStatus,
+    database: databases.Database = Depends(get_database),
+):
+
+    status_id = await get_status_id(database, status.status)
+    if not status_id:
+        raise Exception("No such status found %s".format(status.status))
+    await add_device_status(database, datetime.now(), status.device_id, status_id)
+    return {"device_id": status.device_id}
+
+
+class UpdateError(BaseModel):
+    device_id: int
+    error_message: str
+
+
+@app.post("/api/error")
+async def report_device_error(error: UpdateError, database: databases.Database = Depends(get_database),):
+    await add_device_error(database, datetime.now(), error.device_id, error.error_message)
+    return {"device_id": error.device_id}
+
+
+class AddRead(BaseModel):
+    device_id: int
+    pmtwofive: float | None = None
+    pmten: float | None = None
+    ground_level_ozone: float | None = None
+    carbon_monoxide: float | None = None
+    sulfur_dioxide: float | None = None
+    nitrogen_dioxide: float | None = None
+
+
+@app.post("/api/read")
+async def report_device_read(read: AddRead, database: databases.Database = Depends(get_database)):
+    await add_read(
+        database,
+        event_time=datetime.now(),
+        device_id=read.device_id,
+        pm10=read.pmten,
+        pm25=read.pmtwofive,
+        ground_level_ozone=read.ground_level_ozone,
+        carbon_monoxide=read.carbon_monoxide,
+        sulfur_dioxide=read.sulfur_dioxide,
+        nitrogen_dioxide=read.nitrogen_dioxide,
+    )
+    return {"device_id": read.device_id}
 
 
 def start():
